@@ -1,0 +1,457 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// Bar icon + popup for the living room: TV power, Sonos volume and the way into
+// the remote, which holds the rest. Click opens the panel, scroll changes the
+// Sonos volume, middle-click mutes it, right-click refreshes.
+Panel {
+  id: root
+  moduleName: "eyad.media"
+  ipcTarget: "eyad.media"
+  manageIpc: false
+
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property string title: String(setting("title", "") || strings.t("panel.title"))
+  readonly property bool hideWhenUnreachable: setting("hideWhenUnreachable", false) === true
+  readonly property string tvGlyph: "󰔂"
+  readonly property string volumeGlyph: media.muted ? "󰝟" : (media.volume < 34 ? "󰕿" : (media.volume < 67 ? "󰖀" : "󰕾"))
+
+  visible: !(hideWhenUnreachable && media.loaded && !media.anyReachable)
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  // Poll fast and follow casting while the panel or the remote is showing.
+  readonly property bool watching: opened || remoteLoader.active
+  onWatchingChanged: {
+    media.fastPolling = watching
+    media.watchCast = watching
+    if (watching) media.refresh()
+  }
+  onOpenedChanged: if (opened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  Service {
+    id: media
+    settings: root.settings
+  }
+
+  readonly property string projectUrl: "https://github.com/eyadsibai/omarchy-tv-remote#install"
+  // `media setup` needs a terminal: it lists the TVs found and asks which one.
+  function runSetup() {
+    root.close()
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", "media setup"])
+    setupDone.restart()
+  }
+  // Check again once setup has had time to finish.
+  Timer { id: setupDone; interval: 20000; repeat: true; onTriggered: { media.refresh(); if (!media.needsSetup) stop() } }
+
+  // The caster window (CastWindow.qml): library, links, now playing and the queue.
+  function openCaster() {
+    root.close()
+    casterLoader.active = true
+  }
+
+  LazyLoader {
+    id: casterLoader
+    active: false
+    CastWindow {
+      visible: true
+      onCloseRequested: casterLoader.active = false
+    }
+  }
+
+  // The remote (RemoteWindow.qml), a floating window holding everything but power
+  // and volume: touchpad, buttons, typing and YouTube search, scenes, casting. Its
+  // touchpad speed is kept in a small state file.
+  FileView {
+    id: remoteState
+    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/eyad-media-remote.json"
+    blockLoading: true
+    printErrors: false
+  }
+  property var remoteSaved: {
+    try { return JSON.parse(remoteState.text()) } catch (e) { return {} }
+  }
+  function saveRemote(changes) {
+    var next = Object.assign({}, remoteSaved, changes)
+    remoteSaved = next
+    remoteState.setText(JSON.stringify(next) + "\n")
+  }
+  // Enter in the panel: whatever is needed first, else the remote.
+  function primaryAction() {
+    if (media.missingCli) { Qt.openUrlExternally(root.projectUrl); root.close() }
+    else if (media.needsSetup) root.runSetup()
+    else root.openRemote()
+  }
+  function openRemote() {
+    root.close()
+    remoteLoader.active = true
+  }
+  function toggleRemote() {
+    if (remoteLoader.active) remoteLoader.active = false
+    else openRemote()
+  }
+
+  LazyLoader {
+    id: remoteLoader
+    active: false
+    RemoteWindow {
+      visible: true
+      svc: media
+      speed: root.remoteSaved.speed || 1
+      onSpeedChanged: if (speed !== (root.remoteSaved.speed || 1)) root.saveRemote({ speed: speed })
+      onOpenCasterRequested: root.openCaster()
+      onCloseRequested: remoteLoader.active = false
+    }
+  }
+
+  IpcHandler {
+    target: root.ipcTarget
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function remote(): void { root.toggleRemote() }
+    function refresh(): string { media.refresh(); return "ok" }
+    function status(): string { return media.summary }
+    function setup(): void { root.runSetup() }
+    function scene(name: string): string { media.runScene(name); return "ok" }
+    function volumeUp(): void { media.nudgeVolume(5) }
+    function volumeDown(): void { media.nudgeVolume(-5) }
+    function toggleMute(): void { media.toggleMute() }
+    function togglePower(): void { media.toggleTvPower() }
+    function toggleScreen(): void { media.toggleScreen() }
+    function toggleHeadless(): void { media.toggleHeadless() }
+    function mirrorScreen(): void { media.setScreenLayout("mirror") }
+    function extendScreen(): void { media.setScreenLayout("extend") }
+    function caster(): void { root.openCaster() }
+  }
+
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: root.tvGlyph
+    opacity: (media.tvOn || media.screenActive) && !media.missingCli && !media.needsSetup ? 1.0 : 0.55
+    active: (media.tvOn && media.playing) || media.screenActive
+    tooltipText: root.opened ? "" : media.summary
+    onPressed: function(b) {
+      if (b === Qt.MiddleButton) media.toggleMute()
+      else if (b === Qt.RightButton) media.recheck()
+      else root.toggle()
+    }
+    onWheelMoved: function(delta) { media.nudgeVolume(delta > 0 ? 2 : -2) }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: keyCatcher
+    contentWidth: panel.fittedContentWidth(Style.space(360))
+    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(600))
+
+    PanelKeyCatcher {
+      id: keyCatcher
+      anchors.fill: parent
+      onCloseRequested: root.close()
+      onReturnRequested: root.primaryAction()
+      onActivateRequested: root.primaryAction()
+      onTabRequested: function(direction) { root.switchPanel(direction) }
+      onMoveRequested: function(dx, dy) {
+        if (dx !== 0) media.nudgeVolume(dx * 5)
+      }
+      onTextKey: function(t) {
+        var k = t.toLowerCase()
+        if (k === "r") media.recheck()
+        else if (k === "m") media.toggleMute()
+        else if (k === "p") media.toggleTvPower()
+        else if (k === "+" || k === "=") media.nudgeVolume(5)
+        else if (k === "-") media.nudgeVolume(-5)
+        else if (k === "s") media.toggleScreen()
+        else if (k === "h") media.toggleHeadless()
+        else if (k === "x") media.setScreenLayout(media.screenActive && media.screenLayout === "mirror" ? "extend" : "mirror")
+        else if (k === "c") root.openCaster()
+        else if (k === "o") root.openRemote()
+      }
+
+      Flickable {
+        id: flick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        Column {
+          id: column
+          width: flick.width
+          spacing: Style.space(12)
+
+          PanelHero {
+            id: hero
+            width: parent.width
+            title: root.title
+            meta: media.missingCli ? strings.t("panel.notInstalled")
+                : media.needsSetup ? strings.t("panel.noTv")
+                : media.tvSummary
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            iconOpacity: media.tvOn ? 1.0 : 0.5
+            iconComponent: Component {
+              Text {
+                textFormat: Text.PlainText
+                text: root.tvGlyph
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.display
+              }
+            }
+            trailingControl: Component {
+              ToggleSwitch {
+                id: powerSwitch
+                checked: media.tvOn
+                enabled: !media.missingCli && !media.needsSetup
+                busy: media.busy && media.actionKind === "power"
+                foreground: hero.foreground
+                onToggled: media.toggleTvPower()
+
+                PanelToolTip {
+                  visible: powerSwitch.containsMouse
+                  text: strings.t(media.tvOn ? "panel.tvOff" : "panel.tvOn")
+                  fontFamily: hero.fontFamily
+                }
+              }
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            visible: text !== ""
+            width: parent.width
+            text: media.lastError !== "" ? media.lastError : media.actionStatus
+            color: media.lastError !== "" ? root.urgent : root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+
+          // Without the CLI tools, or before a TV is set up, nothing below works yet.
+          ActionRow {
+            visible: media.missingCli
+            width: parent.width
+            glyph: "󰏗"
+            label: strings.t("panel.install")
+            detail: strings.t("panel.installDetail")
+            onActivated: { Qt.openUrlExternally(root.projectUrl); root.close() }
+          }
+
+          ActionRow {
+            visible: media.needsSetup && !media.missingCli
+            width: parent.width
+            glyph: "󰐲"
+            label: strings.t("panel.setup")
+            detail: strings.t("panel.setupDetail")
+            onActivated: root.runSetup()
+          }
+
+          // The Sonos when one is set up (MEDIA_SONOS), else the TV's own speakers.
+          PanelSectionHeader {
+            visible: !media.missingCli && !media.needsSetup
+            text: !media.hasSonos ? strings.t("panel.tvVolume")
+                : media.sonosReachable && media.sonos.playback ? "SONOS · " + String(media.sonos.playback).replace("_", " ") : "SONOS"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+          }
+
+          RowLayout {
+            visible: !media.missingCli && !media.needsSetup
+            width: parent.width
+            spacing: Style.space(10)
+            enabled: media.volumeReachable
+            opacity: enabled ? 1.0 : 0.5
+
+            PanelActionButton {
+              iconText: root.volumeGlyph
+              tooltipText: strings.t(media.muted ? "panel.unmute" : "panel.mute")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              Layout.alignment: Qt.AlignVCenter
+              onClicked: media.toggleMute()
+            }
+
+            PanelSlider {
+              bar: root.bar
+              Layout.fillWidth: true
+              minimum: 0
+              maximum: 100
+              step: 2
+              integer: true
+              value: media.volume
+              opacity: media.muted ? 0.5 : 1.0
+              onReleased: function(v) { media.setVolume(v) }
+              onRightClicked: media.toggleMute()
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: media.volumeReachable ? Commons.I18n.formatNumber(media.volume) : "—"
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              horizontalAlignment: Text.AlignRight
+              Layout.preferredWidth: Style.space(26)
+              Layout.alignment: Qt.AlignVCenter
+            }
+          }
+
+          PanelSeparator { visible: !media.missingCli && !media.needsSetup; foreground: root.foreground }
+
+          ActionRow {
+            visible: !media.missingCli && !media.needsSetup
+            width: parent.width
+            glyph: "󰍹"
+            label: !media.screenActive ? strings.t("panel.screen.extend")
+                : media.screenMode === "headless" ? strings.t("panel.screen.virtual")
+                : media.screenLayout === "mirror"
+                  ? (media.screenOutput ? strings.t("panel.screen.mirrorsOutput").arg(media.screenOutput) : strings.t("panel.screen.mirrors"))
+                : strings.t("panel.screen.extended")
+            detail: !media.screenActive ? strings.t("panel.screen.detail")
+                : media.screenMode === "headless" ? strings.t("panel.screen.virtualDetail")
+                : strings.t((media.screenLayout === "mirror" ? "panel.screen.mirrorDetail" : "panel.screen.extendDetail")
+                            + (media.screenStreaming ? "" : "Waiting"))
+            onActivated: media.toggleScreen()
+            trailing: Component {
+              RowLayout {
+                spacing: Style.space(6)
+
+                PanelActionButton {
+                  visible: !media.screenActive
+                  iconText: "󰍺"
+                  tooltipText: strings.t("panel.screen.virtualOnly")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: media.toggleHeadless()
+                }
+
+                PanelActionButton {
+                  // Off: start mirrored. Streaming: switch between mirror and extend.
+                  visible: media.screenMode !== "headless"
+                  iconText: media.screenActive && media.screenLayout === "mirror" ? "󰍺" : "󰍹"
+                  tooltipText: strings.t(!media.screenActive ? "panel.screen.mirror"
+                      : media.screenLayout === "mirror" ? "panel.screen.toExtend" : "panel.screen.toMirror")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: media.setScreenLayout(media.screenActive && media.screenLayout === "mirror" ? "extend" : "mirror")
+                }
+
+                ToggleSwitch {
+                  checked: media.screenActive
+                  busy: media.busy && media.actionKind === "screen"
+                  foreground: root.foreground
+                  onToggled: media.toggleScreen()
+                }
+              }
+            }
+          }
+
+          ActionRow {
+            visible: !media.missingCli && !media.needsSetup
+            width: parent.width
+            glyph: "󰑔"
+            label: strings.t("panel.remote")
+            detail: strings.t("panel.remoteDetail")
+            onActivated: root.openRemote()
+          }
+        }
+      }
+    }
+  }
+
+  component ActionRow: CursorSurface {
+    id: row
+    property string glyph: ""
+    property string label: ""
+    property string detail: ""
+    property Component trailing: null
+    signal activated()
+
+    hasCursor: rowMouse.containsMouse
+    foreground: root.foreground
+    implicitHeight: rowLayout.implicitHeight + Style.spacing.rowPaddingX
+
+    MouseArea {
+      id: rowMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: row.activated()
+    }
+
+    RowLayout {
+      id: rowLayout
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(10)
+
+      Text {
+        textFormat: Text.PlainText
+        text: row.glyph
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.icon
+        Layout.alignment: Qt.AlignVCenter
+      }
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(1)
+
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: row.label
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          elide: Text.ElideRight
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          visible: text !== ""
+          Layout.fillWidth: true
+          text: row.detail
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+
+      Loader {
+        active: row.trailing !== null
+        sourceComponent: row.trailing
+        Layout.alignment: Qt.AlignVCenter
+      }
+    }
+  }
+}

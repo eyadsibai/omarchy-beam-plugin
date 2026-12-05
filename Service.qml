@@ -1,0 +1,422 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons as Commons
+
+// State and actions for the living-room widget. Everything goes through the
+// `media` command (~/.local/bin/media), so the widget follows MEDIA_TV and the
+// Sonos address in ~/.config/media/config like the terminal does.
+Item {
+  id: root
+
+  property var settings: ({})
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  property bool loaded: false
+  property var tv: ({})
+  property var sonos: ({})
+  property var screen: ({})
+  property var scenes: []
+  property string lastError: ""
+  property string actionStatus: ""
+  // The `media` command isn't on PATH (the plugin was installed without the CLI tools).
+  property bool missingCli: false
+  // No TV has been set up yet (`media setup` never ran).
+  readonly property bool needsSetup: loaded && setup.configured === false
+  property var setup: ({})
+
+  // Optimistic values so controls react immediately; -1 / "" means "follow
+  // the last status".
+  property int _volume: -1
+  property int _tvPower: -1
+  property int _screenActive: -1
+
+  readonly property bool tvReachable: tv.reachable === true
+  readonly property bool tvOn: _tvPower === -1 ? tv.on === true : _tvPower === 1
+  readonly property bool sonosReachable: sonos.reachable === true
+  readonly property bool sonosMuted: sonos.muted === true
+  // Volume is the Sonos's when one is set up (MEDIA_SONOS), else the TV's own speakers,
+  // the same as `media vol`.
+  readonly property bool hasSonos: !!sonos.host
+  readonly property bool volumeReachable: hasSonos ? sonosReachable : tvOn
+  readonly property bool muted: hasSonos ? sonosMuted : tv.muted === true
+  readonly property var _reportedVolume: hasSonos ? sonos.volume : tv.volume
+  readonly property int volume: _volume >= 0 ? _volume : (_reportedVolume === undefined || _reportedVolume === null ? 0 : _reportedVolume)
+  readonly property bool screenActive: _screenActive === -1 ? screen.active === true : _screenActive === 1
+  readonly property string screenMode: String(screen.mode || "")
+  readonly property string screenOutput: String(screen.output || "")
+  // "extend" (the TV is an extra monitor with its own workspaces) or "mirror" (it shows this screen)
+  readonly property string screenLayout: String(screen.layout || "")
+  readonly property bool screenStreaming: screen.streaming === true
+  readonly property string screenSummary: !screenActive ? ""
+      : screenMode === "headless" ? strings.t("service.screen.virtual")
+      : screenLayout === "mirror" ? strings.t(screenStreaming ? "service.screen.mirroring" : "service.screen.mirroringConnecting")
+      : strings.t(screenStreaming ? "service.screen.extended" : "service.screen.extendedConnecting")
+  readonly property bool anyReachable: tvReachable || sonosReachable || screenActive
+  readonly property string appName: prettyApp(tv.app)
+  readonly property bool busy: actionProcess.running
+  readonly property bool playing: String(sonos.playback || "") === "PLAYING"
+  property string runningLabel: ""
+  // What the running action is, for showing a spinner in the right place:
+  // "power", "screen", "scene", "key", or "" when nothing runs.
+  property string actionKind: ""
+
+  // Casting goes through the cast service (~/.local/bin/cast), which keeps playing
+  // when the panel closes. `cast watch` streams its state while the panel is open.
+  property var videos: []
+  property var cs: ({ state: "idle", queue: [], index: -1, position: 0, duration: 0 })
+  property bool watchCast: false
+  readonly property bool casting: ["preparing", "starting", "playing", "paused"].indexOf(cs.state) >= 0
+  readonly property string castPath: String(cs.src || "")
+  readonly property string castName: String(cs.title || "")
+  readonly property string castState: cs.state === "error" ? "failed" : (cs.state === "playing" || cs.state === "paused" ? cs.state : "starting")
+  readonly property string castMessage: String(cs.message || "")
+  readonly property int castPosition: cs.position || 0
+  readonly property int castDuration: cs.duration || 0
+  readonly property bool castSubtitles: cs.subtitles === true
+  readonly property int queueLength: cs.queue ? cs.queue.length : 0
+  readonly property bool hasNext: cs.index + 1 < queueLength
+
+  readonly property int refreshIntervalSec: {
+    var n = parseInt(String(settings && settings.refreshIntervalSec !== undefined ? settings.refreshIntervalSec : 30), 10)
+    return isFinite(n) ? Math.max(10, Math.min(600, n)) : 30
+  }
+  property bool fastPolling: false
+
+  // `media mpris`: TV playback and casting as a desktop media player, so the media keys
+  // and Omarchy's player widget control them. It only shows up while something plays
+  // on the TV. Off with the "Media keys" setting.
+  readonly property bool mediaKeys: !(settings && settings.mediaKeys === false)
+  property int mprisFailures: 0
+  property bool mprisWaiting: false
+  Process {
+    id: mprisProcess
+    command: ["media", "mpris"]
+    running: root.mediaKeys && !root.missingCli && !root.mprisWaiting && root.mprisFailures < 6
+    stderr: SplitParser { onRead: function(line) { console.log("eyad.media: " + line) } }
+    onExited: function(code) {
+      // 0: another copy already runs it, or it was told to stop. Otherwise try again,
+      // waiting longer each time, and give up after 6 failures.
+      if (code === 0) return
+      root.mprisFailures++
+      root.mprisWaiting = true
+      mprisRetry.interval = Math.min(600, 15 * Math.pow(2, root.mprisFailures)) * 1000
+      mprisRetry.restart()
+    }
+  }
+  Timer {
+    id: mprisRetry
+    onTriggered: root.mprisWaiting = false
+  }
+
+  // "TV on · YouTube", "TV off", ...: the TV's line in the panel and the tooltip.
+  readonly property string tvSummary: !loaded ? strings.t("service.checking")
+      : !tvReachable ? strings.t("service.tvOff")
+      : tvOn ? (appName ? strings.t("service.tvOnApp").arg(appName) : strings.t("service.tvOn"))
+      : strings.t("service.tvStandby")
+
+  readonly property string summary: {
+    if (missingCli) return strings.t("service.missingCli")
+    if (!loaded) return strings.t("service.checking")
+    if (needsSetup) return strings.t("service.needsSetup")
+    var parts = [tvSummary]
+    // Only mention the Sonos when one is set up.
+    if (hasSonos) {
+      if (sonosReachable) parts.push(sonosMuted ? strings.t("service.sonosMuted") : strings.t("service.sonosVolume").arg(Commons.I18n.formatNumber(volume)))
+      else parts.push(strings.t("service.sonosNotFound"))
+    }
+    if (screenActive) parts.push(strings.t("service.screen").arg(screenSummary))
+    return parts.join(" · ")
+  }
+
+  function prettyApp(id) {
+    var s = String(id || "")
+    if (s === "" || s === "?") return ""
+    var brands = {
+      "youtube.leanback.v4": "YouTube",
+      "netflix": "Netflix",
+      "amazon": "Prime Video",
+      "com.disney.disneyplus-prod": "Disney+",
+      "com.apple.appletv": "Apple TV",
+      "spotify-beehive": "Spotify",
+      "com.limelight.webos": "Moonlight"
+    }
+    if (brands[s]) return brands[s]
+    var builtIn = {
+      "com.webos.app.miracast": "service.app.screenShare",
+      "com.palmdts.devmode": "service.app.devMode",
+      "com.webos.app.livetv": "service.app.liveTv",
+      "com.webos.app.home": "service.app.home",
+      "com.webos.app.browser": "service.app.browser",
+      "com.webos.app.photovideo": "service.app.photos",
+      "com.webos.app.mediadiscovery": "service.app.mediaPlayer",
+      "com.webos.app.dlnadmr": "service.app.casting"
+    }
+    if (builtIn[s]) return strings.t(builtIn[s])
+    var hdmi = s.match(/hdmi(\d)/i)
+    if (hdmi) return "HDMI " + hdmi[1]
+    var last = s.split(".").pop()
+    return last.charAt(0).toUpperCase() + last.slice(1)
+  }
+
+  function refresh() {
+    if (statusProcess.running) return
+    statusProcess.running = true
+  }
+
+  function applyStatus(text) {
+    var parsed
+    try { parsed = JSON.parse(text) } catch (e) {
+      lastError = strings.t("service.statusUnreadable")
+      return
+    }
+    tv = parsed.tv || {}
+    setup = parsed.setup || {}
+    sonos = parsed.sonos || {}
+    screen = parsed.screen || {}
+    scenes = parsed.scenes || []
+    loaded = true
+    if (_volume >= 0 && !volumeProcess.running && !volumeDebounce.running) _volume = -1
+    if (_tvPower !== -1 && (tv.on === true) === (_tvPower === 1)) _tvPower = -1
+    if (_screenActive !== -1 && (screen.active === true) === (_screenActive === 1)) _screenActive = -1
+    if (!actionProcess.running && !volumeProcess.running) lastError = ""
+    // Nothing answered: ask less and less often (see the poll timer), from home or not.
+    missedPolls = anyReachable ? 0 : Math.min(missedPolls + 1, 5)
+  }
+
+  // Long-running actions (power, scenes, playback): one at a time.
+  function run(args, label, kind) {
+    if (actionProcess.running) {
+      actionStatus = strings.t("service.stillRunning").arg(runningLabel)
+      statusClear.restart()
+      return
+    }
+    runningLabel = label || args.join(" ")
+    actionKind = kind || ""
+    actionStatus = strings.t("service.running").arg(runningLabel)
+    lastError = ""
+    actionProcess.command = ["media"].concat(args)
+    actionProcess.running = true
+  }
+
+  function setTvPower(on) {
+    _tvPower = on ? 1 : 0
+    powerSettle.restart()
+    run(["tv", on ? "on" : "off"], strings.t(on ? "service.action.tvOn" : "service.action.tvOff"), "power")
+  }
+  function toggleTvPower() { setTvPower(!tvOn) }
+  function setScreen(on) {
+    _screenActive = on ? 1 : 0
+    screenSettle.restart()
+    run(["screen", on ? "on" : "off"], strings.t(on ? "service.action.screenOn" : "service.action.screenOff"), "screen")
+  }
+  function toggleScreen() { setScreen(!screenActive) }
+  // Start in, or switch a running stream to, "extend" or "mirror"
+  function setScreenLayout(layout) {
+    _screenActive = 1
+    screenSettle.restart()
+    run(["screen", layout], strings.t(layout === "mirror" ? "service.action.mirror" : "service.action.extend"), "screen")
+  }
+  function toggleHeadless() {
+    _screenActive = screenActive ? 0 : 1
+    screenSettle.restart()
+    run(["headless", screenActive ? "off" : "on"], strings.t(screenActive ? "service.action.headlessOff" : "service.action.headlessOn"), "screen")
+  }
+  function runScene(name) { run([name], strings.t("service.action.scene").arg(name), "scene") }
+  function tvKey(action) { run(["tv", action], action.charAt(0).toUpperCase() + action.slice(1), "key") }
+
+  // Volume/mute have their own process so they work while a scene runs.
+  function setVolume(v) {
+    _volume = Math.max(0, Math.min(100, Math.round(v)))
+    volumeDebounce.restart()
+  }
+  function nudgeVolume(delta) { setVolume(volume + delta) }
+  function toggleMute() {
+    if (hasSonos) sonos = Object.assign({}, sonos, { muted: !sonosMuted })
+    else tv = Object.assign({}, tv, { muted: !muted })
+    runVolume([muted ? "mute" : "unmute"])
+  }
+  function runVolume(args) {
+    if (volumeProcess.running) { _pendingVolume = args; return }
+    volumeProcess.command = ["media"].concat(args)
+    volumeProcess.running = true
+  }
+  property var _pendingVolume: null
+
+  function refreshVideos() {
+    if (!videosProcess.running) videosProcess.running = true
+  }
+
+  function castCmd(args) { Quickshell.execDetached(["cast"].concat(args)) }
+  function cast(path) { if (path) castCmd(["play", path]) }
+  function stopCast() { castCmd(["stop"]) }
+  function seekCast(secs) { castCmd(["seek", String(Math.max(0, Math.round(secs)))]) }
+  function toggleCast() { castCmd(["toggle"]) }
+  function nextCast() { castCmd(["next"]) }
+
+  function browseVideo() {
+    if (!browseProcess.running) browseProcess.running = true
+  }
+
+  function formatTime(secs) {
+    if (secs < 0) return "–:––"
+    var h = Math.floor(secs / 3600), m = Math.floor(secs / 60) % 60, s = secs % 60
+    var mm = h > 0 && m < 10 ? "0" + m : String(m)
+    return (h > 0 ? h + ":" : "") + mm + ":" + (s < 10 ? "0" : "") + s
+  }
+
+  function formatSize(bytes) {
+    if (bytes >= 1073741824) return strings.t("service.size.gb").arg(Commons.I18n.formatNumber(bytes / 1073741824, 1))
+    if (bytes >= 1048576) return strings.t("service.size.mb").arg(Commons.I18n.formatNumber(Math.round(bytes / 1048576)))
+    return strings.t("service.size.kb").arg(Commons.I18n.formatNumber(Math.max(1, Math.round(bytes / 1024))))
+  }
+
+  // Polls in a row where neither the TV, the Sonos nor the screen answered (at most 5).
+  property int missedPolls: 0
+  // Every refreshIntervalSec while something answers; while nothing does (the TV is
+  // unplugged, or this laptop is away from home), twice as long after each miss, up
+  // to 5 minutes. Opening the panel or the remote polls every 5s regardless.
+  readonly property int pollIntervalSec: fastPolling ? 5
+      : Math.min(Math.max(refreshIntervalSec, 300), refreshIntervalSec * Math.pow(2, missedPolls))
+
+  Timer {
+    interval: root.pollIntervalSec * 1000
+    repeat: true
+    running: !root.missingCli
+    triggeredOnStart: true
+    onTriggered: root.refresh()
+  }
+
+  Timer {
+    id: volumeDebounce
+    interval: 150
+    onTriggered: root.runVolume(["vol", String(root._volume)])
+  }
+
+  // The TV takes a while to wake or sleep; stop pretending after 45s.
+  Timer {
+    id: powerSettle
+    interval: 45000
+    onTriggered: { root._tvPower = -1; root.refresh() }
+  }
+  Timer {
+    id: screenSettle
+    interval: 45000
+    onTriggered: { root._screenActive = -1; root.refresh() }
+  }
+
+  Process {
+    id: videosProcess
+    command: ["cast", "videos"]
+    stdout: StdioCollector { id: videosOut; waitForEnd: true }
+    onExited: function(code) {
+      if (code !== 0) return
+      try {
+        var rows = JSON.parse(videosOut.text)
+        root.videos = Array.isArray(rows) ? rows.slice(0, 500) : []
+      } catch (e) {
+        root.videos = []
+      }
+    }
+  }
+
+  Process {
+    id: castWatch
+    command: ["cast", "watch"]
+    running: root.watchCast
+    stdout: SplitParser {
+      onRead: function(line) {
+        try { root.cs = JSON.parse(line) } catch (e) {}
+      }
+    }
+  }
+
+  // GTK file chooser for videos outside the usual folders.
+  Process {
+    id: browseProcess
+    property bool exited: false
+    command: ["zenity", "--file-selection", "--title=" + strings.t("service.browse.title"),
+      "--file-filter=" + strings.t("service.browse.videos") + " | *.mp4 *.mkv *.webm *.mov *.m4v *.avi *.ts *.MP4 *.MKV *.MOV",
+      "--file-filter=" + strings.t("service.browse.all") + " | *"]
+    stdout: StdioCollector { id: browseOut; waitForEnd: true }
+    onRunningChanged: {
+      if (running) exited = false
+      // A missing zenity binary never emits onExited.
+      else if (!exited) Qt.callLater(function() {
+        if (!browseProcess.exited) root.lastError = strings.t("service.needZenity")
+      })
+    }
+    onExited: function(code) {
+      exited = true
+      var path = String(browseOut.text || "").trim()
+      if (code === 0 && path !== "") root.cast(path)
+    }
+  }
+
+  Timer { id: statusClear; interval: 3000; onTriggered: root.actionStatus = "" }
+  Timer { id: delayedRefresh; interval: 1500; onTriggered: root.refresh() }
+
+  Process {
+    id: statusProcess
+    property bool exited: false
+    command: ["media", "status", "--json"]
+    stdout: StdioCollector { id: statusOut; waitForEnd: true }
+    onRunningChanged: {
+      if (running) exited = false
+      // A command that isn't on PATH never starts, so it never emits onExited.
+      else if (!exited) Qt.callLater(function() {
+        if (!statusProcess.exited) root.missingCli = true
+      })
+    }
+    onExited: function(code) {
+      exited = true
+      root.missingCli = false
+      if (code === 0) root.applyStatus(statusOut.text)
+      else root.lastError = strings.t("service.statusFailed")
+    }
+  }
+
+  // Check again for the CLI tools (e.g. after installing them) when asked to.
+  function recheck() {
+    missingCli = false
+    refresh()
+  }
+
+  Process {
+    id: actionProcess
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: actionErr; waitForEnd: true }
+    onExited: function(code) {
+      if (code === 0) {
+        root.actionStatus = ""
+      } else {
+        var lines = String(actionErr.text || "").trim().split("\n")
+        root.lastError = lines[lines.length - 1] || strings.t("service.failed").arg(root.runningLabel)
+        root.actionStatus = ""
+        root._tvPower = -1
+        root._screenActive = -1
+      }
+      root.actionKind = ""
+      delayedRefresh.restart()
+    }
+  }
+
+  Process {
+    id: volumeProcess
+    stderr: StdioCollector { id: volumeErr; waitForEnd: true }
+    onExited: function(code) {
+      if (code !== 0) {
+        var lines = String(volumeErr.text || "").trim().split("\n")
+        root.lastError = lines[lines.length - 1] || strings.t(root.hasSonos ? "service.sonosNoAnswer" : "service.tvNoAnswer")
+      }
+      if (root._pendingVolume) {
+        var next = root._pendingVolume
+        root._pendingVolume = null
+        root.runVolume(next)
+      } else {
+        delayedRefresh.restart()
+      }
+    }
+  }
+}
