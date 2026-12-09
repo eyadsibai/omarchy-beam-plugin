@@ -1,16 +1,63 @@
-# Beam — Omarchy bar remote for your TV
+# Beam TV: Omarchy bar remote for your TV
+
+![The Beam panel](preview.png)
 
 The Omarchy bar widget from [beam-tv](https://github.com/eyadsibai/beam-tv):
 TV power and volume, a full remote with a touchpad and typing, casting videos, the TV as a
 wireless screen, and media keys, for LG webOS, Samsung Tizen, Android/Google and DLNA TVs.
 
+## Dependencies
+
+The widget drives the `beam` command, so install Beam first, then set up your TV:
+
 ```sh
-omarchy plugin add https://github.com/eyadsibai/beam-tv-plugin --enable
+yay -S beam-tv-git        # Arch / Omarchy (AUR); Homebrew and Nix work too
+beam setup
 ```
 
-It needs the `beam` command from beam-tv: see its
-[install steps](https://github.com/eyadsibai/beam-tv#install). The widget tells
-you if it's missing, and offers to set up your TV.
+Other ways to install are in beam-tv's [install steps](https://github.com/eyadsibai/beam-tv#install).
+If `beam` is missing, the widget says so and links there. Optional extras, such as Moonlight for
+the TV as a screen or soco-cli for a Sonos, are listed in the same place.
 
-This repo is a copy made automatically from beam-tv; send issues and pull
-requests [there](https://github.com/eyadsibai/beam-tv/issues).
+## Install
+
+```sh
+omarchy plugin add https://github.com/eyadsibai/omarchy-beam-plugin --enable
+```
+
+## Usage
+
+- Click the TV icon for the panel: power, volume, TVs, the TV as a screen, and the remote.
+- Scroll on the icon for volume, middle-click to mute, right-click to refresh.
+- Press Enter in the panel for the remote: touchpad, keys, typing, app buttons and casting.
+- The widget's settings (title, refresh interval, hide when away, media keys) are in
+  Omarchy's bar settings.
+
+## Remove
+
+```sh
+omarchy plugin remove eyad.beam
+```
+
+That disables the widget and deletes its folder. The widget keeps one small file of its own,
+the remote's touchpad speed; delete it too if you like:
+
+```sh
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/eyad-beam-remote.json"
+```
+
+Beam itself stays until you uninstall the package (`yay -R beam-tv-git`, or see beam-tv's
+README for the other installs). Uninstalling keeps your settings in `~/.config/beam`; to
+remove those too:
+
+```sh
+rm -rf ~/.config/beam
+```
+
+The widget changes your settings only when you ask it to: picking a TV in the panel makes it
+your default TV (the same as `beam use`), and `beam setup` runs only when you click Set up.
+
+## License and issues
+
+MIT, see [LICENSE](LICENSE). This repo is a copy made automatically from beam-tv; send issues
+and pull requests [there](https://github.com/eyadsibai/beam-tv/issues).
