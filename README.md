@@ -11,7 +11,7 @@ wireless screen, and media keys, for LG webOS, Samsung Tizen, Android/Google and
 The widget drives the `beam` command, so install Beam first, then set up your TV:
 
 ```sh
-yay -S beam-tv-git        # Arch / Omarchy (AUR); Homebrew and Nix work too
+yay -S beam-tv-bin        # Arch / Omarchy (AUR); Homebrew and Nix work too
 beam setup
 ```
 
@@ -46,7 +46,7 @@ the remote's touchpad speed; delete it too if you like:
 rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/eyad-beam-remote.json"
 ```
 
-Beam itself stays until you uninstall the package (`yay -R beam-tv-git`, or see beam-tv's
+Beam itself stays until you uninstall the package (`yay -R beam-tv-bin`, or see beam-tv's
 README for the other installs). Uninstalling keeps your settings in `~/.config/beam`; to
 remove those too:
 
