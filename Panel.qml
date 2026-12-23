@@ -256,6 +256,16 @@ Panel {
           width: flick.width
           spacing: Style.space(12)
 
+          Text {
+            width: parent.width
+            text: strings.t("panel.renameNotice")
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            color: root.foreground
+          }
+
           PanelHero {
             id: hero
             width: parent.width

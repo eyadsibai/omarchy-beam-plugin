@@ -69,6 +69,7 @@
   "cast.tv.starting": "starting",
   "cast.tv.stopped": "stopped",
   "cast.windowTitle": "Cast",
+  "panel.renameNotice": "This widget is now Rimokon · after updating, run rimokon --widget-migrate",
   "panel.install": "Install Beam (Enter)",
   "panel.installDetail": "This widget needs the beam command · installs it in a terminal",
   "panel.mute": "Mute (m)",

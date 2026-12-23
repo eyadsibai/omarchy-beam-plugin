@@ -73,6 +73,7 @@
   "cast.tv.starting": "جارٍ البدء",
   "cast.tv.stopped": "متوقف",
   "cast.windowTitle": "البث",
+  "panel.renameNotice": "أصبحت هذه الأداة ريموكون · بعد التحديث، شغّل rimokon --widget-migrate",
   "panel.install": "ثبّت Beam (Enter)",
   "panel.installDetail": "تحتاج هذه الأداة إلى أمر beam · يثبّته في نافذة طرفية",
   "panel.mute": "كتم الصوت (m)",
